@@ -3347,7 +3347,7 @@ class UartAssistantWindow(QMainWindow):
     
     def on_batch_enabled(self, enabled):
         print(f"[DEBUG] 批量发送启用状态: {enabled}")
-        self.batch_start_btn.setEnabled(enabled)
+        self.batch_start_btn.setEnabled(enabled and not self.batch_sending)
     
     def on_batch_infinite_toggled(self, checked):
         print(f"[DEBUG] 无限循环状态: {checked}")
@@ -3449,6 +3449,8 @@ class UartAssistantWindow(QMainWindow):
         self._update_batch_progress_label()
 
     def start_batch_send(self):
+        if self.batch_sending or not self.batch_enable_check.isChecked():
+            return
         print("[DEBUG] 开始批量发送")
         if not self.is_open:
             print("[DEBUG] 串口未打开")
