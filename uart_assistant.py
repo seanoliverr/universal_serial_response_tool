@@ -5,6 +5,7 @@ import sys
 import json
 import os
 import logging
+import time
 from datetime import datetime
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QSplitter, QLabel, QPushButton, 
@@ -12,8 +13,8 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QStatusBar, QMessageBox, QFileDialog, QShortcut, 
                              QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
                              QDialog, QTabWidget, QSizePolicy, QScrollArea, QLayout)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QSettings, QRect, QSize, QPoint
-from PyQt5.QtGui import QFont, QKeySequence, QTextCursor
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QSettings, QRect, QSize, QPoint, QEvent
+from PyQt5.QtGui import QFont, QKeySequence, QTextCursor, QColor, QTextCharFormat, QTextDocument, QBrush
 
 import serial
 import serial.tools.list_ports
@@ -79,6 +80,25 @@ EN_TRANSLATIONS = {
     "显示发送": "Show Sent",
     "发送": "Send",
     "清空": "Clear",
+    "↑/↓ 召回历史 · Ctrl+S 发送": "↑/↓ Recall history · Ctrl+S Send",
+    # 接收区搜索
+    "搜索": "Search",
+    "搜索接收内容...": "Search receive output...",
+    "上一个": "Previous",
+    "下一个": "Next",
+    "只看匹配行": "Filter matches",
+    "关闭": "Close",
+    "匹配：": "Matches: ",
+    # 批量运行反馈
+    "结果": "Result",
+    "发送中": "Sending",
+    "失败": "Failed",
+    "无效": "Invalid",
+    "下一条：": "Next: ",
+    "立即": "now",
+    "指令为空或 HEX 格式无效": "Command is empty or HEX format is invalid",
+    "开始批量发送（F5）": "Start batch send (F5)",
+    "停止批量发送（F6）": "Stop batch send (F6)",
     # 自动应答
     "启用自动应答": "Enable Auto Reply",
     "失配统计按帧头判定": "Mismatch Count by Frame Head",
@@ -432,9 +452,24 @@ class UartAssistantWindow(QMainWindow):
         self.hex_mode = False
         self.show_timestamp = True
         self.batch_sending = False
-        self.batch_timer = None
         self.batch_count = 0
         self.batch_total = 0
+        # 批量发送调度定时器（可取消、可重挂）。采用"发完本条→按本条间隔等待→发下一条"语义，
+        # 运行中任何指令参数变化都立即按新值重新挂起，不再使用一次性快照 + 匿名 singleShot。
+        self.batch_timer = QTimer(self)
+        self.batch_timer.setSingleShot(True)
+        self.batch_timer.timeout.connect(self._batch_send_next)
+        # _pending_cmd_id：下一次 timeout 要发送的指令对象 id()；发送期间为 None。
+        self._pending_cmd_id = None
+        # _last_sent_cmd_id：刚发完的指令对象 id()，用于编辑保存后定位"下一条"。
+        self._last_sent_cmd_id = None
+        self._batch_current_cmd_id = None  # 当前正在执行的指令（表格高亮）
+        self._batch_next_cmd_id = None     # 倒计时结束后将发送的指令
+        self._batch_next_due_ms = None     # 下一条发送截止时间（单调时钟，毫秒）
+        self._batch_results = {}           # 指令 id -> (结果文本, 提示信息)
+        self.batch_countdown_timer = QTimer(self)
+        self.batch_countdown_timer.setInterval(100)
+        self.batch_countdown_timer.timeout.connect(self._update_batch_countdown)
         self.auto_reply_enabled = False
         # 失配统计口径：True=精确判定（找到规则帧头且收满匹配帧总长仍未命中才计失配，
         # 排除 OK/+RECV:ERROR 等无关回应与分片截断）；False=宽松判定（缓冲超时未命中即计）。
@@ -454,7 +489,11 @@ class UartAssistantWindow(QMainWindow):
         # 由 _precompile_rules() 在规则变动后重建。
         self._rules_mismatch_specs = []
         self.quick_commands = []
+        # 单次发送历史：每项保存原始输入文本和格式，便于 ↑/↓ 完整召回
         self.send_history = []
+        self.send_history_index = None
+        self._send_history_draft = ("", False)
+        self._loading_send_history = False
         self.start_time = None
         self.last_receive_count = 0
         self.speed_timer = QTimer()
@@ -472,6 +511,9 @@ class UartAssistantWindow(QMainWindow):
         self.buffer_flush_threshold = 4096  # 缓冲区超过 4KB 立即 flush，避免一次 insert 过大导致 UI 卡顿
         self.buffer_max_wait_ms = 200       # 首字节到达后最长等待时间兜底（ms）
         self._buffer_first_byte_ms = 0      # 当前缓冲首字节到达的 monotonic 毫秒时间戳（0 表示无数据）
+        self.receive_line_count = 0         # 接收区当前行数
+        self.receive_display_lines = []     # 完整行模型，供搜索过滤后恢复显示
+        self._last_rx_frame_ms = None       # 上一接收帧首字节时间（单调时钟，毫秒）
         
         # 自动应答接收缓冲区
         self.auto_reply_buffer = bytearray()
@@ -739,7 +781,10 @@ class UartAssistantWindow(QMainWindow):
         if hasattr(self, 'commands_table'):
             self.commands_table.setHorizontalHeaderLabels(
                 [self._tr("操作"), self._tr("选中"), self._tr("名称"),
-                 self._tr("指令"), self._tr("格式")])
+                 self._tr("指令"), self._tr("格式"), self._tr("结果")])
+            for row in range(self.commands_table.rowCount()):
+                self._apply_batch_row_visual(row)
+            self._update_batch_progress_label()
         if hasattr(self, 'rules_table'):
             self.rules_table.setHorizontalHeaderLabels(
                 [self._tr("操作"), self._tr("启用"), self._tr("名称"),
@@ -840,8 +885,10 @@ class UartAssistantWindow(QMainWindow):
         
         # 指令表格
         self.commands_table = QTableWidget()
-        self.commands_table.setColumnCount(5)
-        self.commands_table.setHorizontalHeaderLabels([self._tr("操作"), self._tr("选中"), self._tr("名称"), self._tr("指令"), self._tr("格式")])
+        self.commands_table.setColumnCount(6)
+        self.commands_table.setHorizontalHeaderLabels([
+            self._tr("操作"), self._tr("选中"), self._tr("名称"),
+            self._tr("指令"), self._tr("格式"), self._tr("结果")])
         # 允许用户手动拖动列宽（Interactive）；指令列自适应填满剩余空间
         h_header = self.commands_table.horizontalHeader()
         h_header.setSectionResizeMode(QHeaderView.Interactive)
@@ -853,6 +900,7 @@ class UartAssistantWindow(QMainWindow):
         self.commands_table.setColumnWidth(1, 110)  # 选中：复选框 + 间隔标签
         self.commands_table.setColumnWidth(2, 100)  # 名称
         self.commands_table.setColumnWidth(4, 60)   # 格式
+        self.commands_table.setColumnWidth(5, 64)   # 逐条发送结果
         # 允许右键菜单：上移/下移
         self.commands_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.commands_table.customContextMenuRequested.connect(self.on_batch_commands_context_menu)
@@ -920,12 +968,14 @@ class UartAssistantWindow(QMainWindow):
         control_layout = QHBoxLayout()
         self.batch_start_btn = QPushButton()
         self._reg(self.batch_start_btn.setText, "开始")
+        self._reg(self.batch_start_btn.setToolTip, "开始批量发送（F5）")
         self.batch_start_btn.clicked.connect(self.start_batch_send)
         self.batch_start_btn.setEnabled(False)
         control_layout.addWidget(self.batch_start_btn)
-        
+
         self.batch_stop_btn = QPushButton()
         self._reg(self.batch_stop_btn.setText, "停止")
+        self._reg(self.batch_stop_btn.setToolTip, "停止批量发送（F6）")
         self.batch_stop_btn.clicked.connect(self.stop_batch_send)
         self.batch_stop_btn.setEnabled(False)
         control_layout.addWidget(self.batch_stop_btn)
@@ -968,6 +1018,8 @@ class UartAssistantWindow(QMainWindow):
         self.send_text.setFont(QFont("Consolas", DEFAULT_FONT_SIZE))
         self.send_text.setMinimumHeight(100)
         self.send_text.textChanged.connect(self.update_send_stats)
+        self.send_text.textChanged.connect(self._on_send_input_changed)
+        self.send_text.installEventFilter(self)
         single_layout.addWidget(self.send_text, 1)
         
         btn_layout = QHBoxLayout()
@@ -984,6 +1036,9 @@ class UartAssistantWindow(QMainWindow):
         
         self.send_stats_label = QLabel("长度：0 字节")
         btn_layout.addWidget(self.send_stats_label)
+        history_hint = self._mklabel("↑/↓ 召回历史 · Ctrl+S 发送")
+        history_hint.setStyleSheet("color: #777;")
+        btn_layout.addWidget(history_hint)
         btn_layout.addStretch()
         single_layout.addLayout(btn_layout)
         
@@ -1593,7 +1648,15 @@ class UartAssistantWindow(QMainWindow):
         bottom_layout.addWidget(self.wrap_check)
         
         bottom_layout.addStretch()
-        
+
+        # 接收区搜索（Ctrl+F 唤起）
+        self.receive_search_btn = QPushButton()
+        self._reg(self.receive_search_btn.setText, "搜索")
+        self.receive_search_btn.setMaximumHeight(25)
+        self.receive_search_btn.setToolTip("Ctrl+F")
+        self.receive_search_btn.clicked.connect(lambda: self.toggle_receive_search(True))
+        bottom_layout.addWidget(self.receive_search_btn)
+
         # 保存 / 清除 接收区
         save_btn = QPushButton()
         self._reg(save_btn.setText, "保存")
@@ -1614,17 +1677,65 @@ class UartAssistantWindow(QMainWindow):
         parent_layout.addWidget(settings_group)
     
     def create_receive_panel(self):
-        """创建接收面板（仅文本显示区，最大化显示面积）"""
+        """创建接收面板：可选搜索栏 + 文本显示区"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        
+        layout.setSpacing(3)
+
+        self.receive_search_widget = QWidget()
+        search_layout = QHBoxLayout(self.receive_search_widget)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        search_layout.setSpacing(5)
+        self.receive_search_edit = QLineEdit()
+        self.receive_search_edit.setMaximumHeight(25)
+        self.receive_search_edit.setClearButtonEnabled(True)
+        self._reg(self.receive_search_edit.setPlaceholderText, "搜索接收内容...")
+        self.receive_search_edit.textChanged.connect(self.on_receive_search_changed)
+        self.receive_search_edit.returnPressed.connect(self.find_receive_next)
+        search_layout.addWidget(self.receive_search_edit, 1)
+
+        self.receive_find_prev_btn = QPushButton("↑")
+        self.receive_find_prev_btn.setFixedWidth(28)
+        self._reg(self.receive_find_prev_btn.setToolTip, "上一个")
+        self.receive_find_prev_btn.clicked.connect(self.find_receive_previous)
+        search_layout.addWidget(self.receive_find_prev_btn)
+        self.receive_find_next_btn = QPushButton("↓")
+        self.receive_find_next_btn.setFixedWidth(28)
+        self._reg(self.receive_find_next_btn.setToolTip, "下一个")
+        self.receive_find_next_btn.clicked.connect(self.find_receive_next)
+        search_layout.addWidget(self.receive_find_next_btn)
+
+        self.receive_filter_check = QCheckBox()
+        self._reg(self.receive_filter_check.setText, "只看匹配行")
+        self.receive_filter_check.toggled.connect(self.on_receive_filter_toggled)
+        search_layout.addWidget(self.receive_filter_check)
+
+        self.receive_match_count_label = QLabel("")
+        self.receive_match_count_label.setMinimumWidth(70)
+        self.receive_match_count_label.setStyleSheet("color: #666;")
+        search_layout.addWidget(self.receive_match_count_label)
+
+        close_search_btn = QPushButton()
+        self._reg(close_search_btn.setText, "关闭")
+        close_search_btn.setMaximumHeight(25)
+        close_search_btn.clicked.connect(self.close_receive_search)
+        search_layout.addWidget(close_search_btn)
+
+        self.receive_search_widget.setVisible(False)
+        layout.addWidget(self.receive_search_widget)
+
         self.receive_text = QTextEdit()
         self.receive_text.setReadOnly(True)
         self.receive_text.setFont(QFont("Consolas", DEFAULT_FONT_SIZE))
         self.receive_text.setLineWrapMode(QTextEdit.NoWrap)  # 禁用自动换行
         layout.addWidget(self.receive_text)
-        
+
+        # Esc 关闭搜索栏（仅在搜索栏获得焦点/位于其中时生效）
+        esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self.receive_search_widget)
+        esc_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        esc_shortcut.activated.connect(self.close_receive_search)
+
         return widget
     
     def refresh_ports(self):
@@ -1664,9 +1775,10 @@ class UartAssistantWindow(QMainWindow):
             # 清空缓冲区
             self.receive_buffer.clear()
             self._buffer_first_byte_ms = 0
+            self._last_rx_frame_ms = None
             self.auto_reply_buffer.clear()
             self.auto_reply_buffer_timer.stop()
-            
+
             self.serial_port = serial.Serial(
                 port=port, baudrate=baudrate, bytesize=bytesize,
                 stopbits=stopbits, parity=parity, timeout=DEFAULT_TIMEOUT
@@ -1696,7 +1808,12 @@ class UartAssistantWindow(QMainWindow):
     
     def close_serial(self):
         print("[DEBUG] 关闭串口")
-        
+
+        # 关闭串口时必须联动停止批量，避免定时器继续尝试写入已关闭端口
+        if self.batch_sending:
+            self.stop_batch_send()
+        self._last_rx_frame_ms = None
+
         # 关闭接收日志文件
         self.close_receive_log_file()
         
@@ -1811,16 +1928,30 @@ class UartAssistantWindow(QMainWindow):
         None
     )
 
-    def display_receive_data(self, data, direction='RX'):
-        """显示接收数据"""
+    def display_receive_data(self, data, direction='RX', frame_time_ms=None):
+        """显示一帧数据；frame_time_ms 为 RX 帧首字节到达的单调时钟毫秒值。"""
         if not isinstance(data, bytes) or len(data) == 0:
             return
         
-        # 每次显示数据都在新行开始
+        # 时间戳与接收帧间隔：Δt 只标在本帧第一行，避免一帧多行时重复显示
+        import time
+        now_ms = int(frame_time_ms or (time.monotonic() * 1000))
         timestamp = ""
+        continuation_timestamp = ""
+        delta_text = "--"
+        if direction == 'RX':
+            if self._last_rx_frame_ms is not None:
+                delta_ms = max(0, now_ms - self._last_rx_frame_ms)
+                delta_text = f"{delta_ms / 1000:.2f}s" if delta_ms >= 1000 else f"{delta_ms:.1f}ms"
+            self._last_rx_frame_ms = now_ms
         if self.show_timestamp:
-            timestamp = f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] "
-        
+            time_str = datetime.now().strftime('%H:%M:%S.%f')[:-3]
+            continuation_timestamp = f"[{time_str}] "
+            if direction == 'RX':
+                timestamp = f"[{time_str} | Δt {delta_text}] "
+            else:
+                timestamp = continuation_timestamp
+
         if self.hex_mode:
             hex_str = data.hex(' ').upper()
             text = f"{timestamp}[{direction}] {hex_str}\n"
@@ -1828,55 +1959,52 @@ class UartAssistantWindow(QMainWindow):
             text_str = data.decode('utf-8', errors='replace')
             # 快速过滤：删除除 \t \r \n 以外的控制字符（C 层实现，速度远快于 Python 循环）
             text_str = text_str.translate(self._TEXT_STRIP_TABLE)
-            if '\n' in text_str:
-                # 保留原有"每行都带 timestamp + [dir]"的显示风格
-                lines = text_str.split('\n')
-                text = ''.join(f"{timestamp}[{direction}] {line}\n" for line in lines)
-            else:
-                text = f"{timestamp}[{direction}] {text_str}\n"
-        
-        # 冻结重绘，把插入 + 裁剪 + 滚动条更新一起打包，只触发一次 repaint
-        receive_text = self.receive_text
-        receive_text.setUpdatesEnabled(False)
-        try:
-            scrollbar = receive_text.verticalScrollBar()
-            at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+            data_lines = text_str.split('\n') if '\n' in text_str else [text_str]
+            parts = []
+            for i, line in enumerate(data_lines):
+                line_timestamp = timestamp if i == 0 else continuation_timestamp
+                parts.append(f"{line_timestamp}[{direction}] {line}\n")
+            text = ''.join(parts)
 
-            cursor = receive_text.textCursor()
-            cursor.movePosition(QTextCursor.End)
-            cursor.insertText(text)
-            
-            # 简单的行数限制方案 - 不跟踪字节大小，只跟踪行数
-            # 每次累计行数超过阈值就删除前面部分
-            if not hasattr(self, 'receive_line_count'):
-                self.receive_line_count = 0
-            
-            self.receive_line_count += text.count('\n')
-            
-            if self.receive_line_count > 2000:
-                doc = receive_text.document()
-                block_count = doc.blockCount()
-                if block_count > 2000:
-                    delete_count = block_count - 1500
-                    if delete_count > 0:
-                        del_cursor = receive_text.textCursor()
-                        del_cursor.setPosition(0)
-                        for _ in range(delete_count):
-                            del_cursor.movePosition(QTextCursor.NextBlock, QTextCursor.KeepAnchor)
-                        del_cursor.removeSelectedText()
-                        self.receive_line_count = 1500
-                        # 若用户正在查看历史（不在底部），补偿滚动条位置，避免视图跳动
-                        if not at_bottom:
-                            line_height = receive_text.fontMetrics().lineSpacing()
-                            new_val = scrollbar.value() - delete_count * line_height
-                            scrollbar.setValue(max(0, new_val))
-            
-            # 仅当插入前位于底部时才自动滚到最新；否则保持当前查看位置
-            if at_bottom:
-                scrollbar.setValue(scrollbar.maximum())
-        finally:
-            receive_text.setUpdatesEnabled(True)
-        
+        # 同步维护完整行模型。界面在过滤状态下只显示匹配行，关闭过滤后可完整恢复。
+        new_lines = text.split('\n')
+        if new_lines and new_lines[-1] == '':
+            new_lines.pop()
+        self.receive_display_lines.extend(new_lines)
+        trimmed = False
+        if len(self.receive_display_lines) > 2000:
+            del self.receive_display_lines[:-1500]
+            trimmed = True
+        self.receive_line_count = len(self.receive_display_lines)
+
+        keyword = self.receive_search_edit.text()
+        filter_only = self.receive_filter_check.isChecked() and bool(keyword)
+        if filter_only:
+            folded = keyword.casefold()
+            lines_to_show = [line for line in new_lines if folded in line.casefold()]
+        else:
+            lines_to_show = new_lines
+
+        if trimmed:
+            self._rerender_receive_view()
+        elif lines_to_show:
+            receive_text = self.receive_text
+            receive_text.setUpdatesEnabled(False)
+            try:
+                scrollbar = receive_text.verticalScrollBar()
+                at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+                cursor = receive_text.textCursor()
+                cursor.movePosition(QTextCursor.End)
+                cursor.insertText('\n'.join(lines_to_show) + '\n')
+                # 仅当插入前位于底部时才自动滚到最新；否则保持当前查看位置
+                if at_bottom:
+                    scrollbar.setValue(scrollbar.maximum())
+            finally:
+                receive_text.setUpdatesEnabled(True)
+
+        if keyword:
+            self._apply_receive_search_highlights()
+
         # 将显示的内容写入接收日志文件（短开追加，不占用句柄，日志可随时删除）
         if self.save_receive_log and self.receive_log_filename:
             log_text = text.rstrip()
@@ -1890,6 +2018,104 @@ class UartAssistantWindow(QMainWindow):
                     self.update_current_log_label()
                     self.log_label_update_count = 0
     
+    # ==================== 接收区搜索 / 过滤 ====================
+    def toggle_receive_search(self, visible=None):
+        """显示/隐藏搜索栏；Ctrl+F 重复按下时切换。"""
+        if visible is None:
+            visible = not self.receive_search_widget.isVisible()
+        self.receive_search_widget.setVisible(visible)
+        if visible:
+            self.receive_search_edit.setFocus()
+            self.receive_search_edit.selectAll()
+
+    def close_receive_search(self):
+        """关闭搜索栏并退出过滤，避免隐藏搜索后仍只显示部分日志。"""
+        self.receive_search_edit.clear()
+        self.receive_filter_check.setChecked(False)
+        self.receive_text.setExtraSelections([])
+        self.receive_match_count_label.setText("")
+        self.receive_search_widget.setVisible(False)
+
+    def on_receive_search_changed(self, _text):
+        if self.receive_filter_check.isChecked():
+            self._rerender_receive_view()
+        else:
+            self._apply_receive_search_highlights()
+
+    def on_receive_filter_toggled(self, _checked):
+        self._rerender_receive_view()
+
+    def _rerender_receive_view(self):
+        """按当前关键字和过滤开关，从完整行模型重建接收区。"""
+        if not hasattr(self, 'receive_text'):
+            return
+        keyword = self.receive_search_edit.text()
+        only_matches = self.receive_filter_check.isChecked() and bool(keyword)
+        if only_matches:
+            folded = keyword.casefold()
+            lines = [line for line in self.receive_display_lines if folded in line.casefold()]
+        else:
+            lines = self.receive_display_lines
+
+        scrollbar = self.receive_text.verticalScrollBar()
+        at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+        old_value = scrollbar.value()
+        self.receive_text.setPlainText('\n'.join(lines) + ('\n' if lines else ''))
+        if at_bottom:
+            scrollbar.setValue(scrollbar.maximum())
+        else:
+            scrollbar.setValue(min(old_value, scrollbar.maximum()))
+        self._apply_receive_search_highlights()
+
+    def _apply_receive_search_highlights(self):
+        """高亮当前视图中的全部搜索结果，并显示匹配数量。"""
+        keyword = self.receive_search_edit.text()
+        if not keyword:
+            self.receive_text.setExtraSelections([])
+            self.receive_match_count_label.setText("")
+            return
+
+        highlight_format = QTextCharFormat()
+        highlight_format.setBackground(QColor("#FFF59D"))
+        selections = []
+        # Qt 文本查找默认不区分大小写；区分大小写需显式传 FindCaseSensitively
+        flags = QTextDocument.FindFlags()
+        doc = self.receive_text.document()
+        search_cursor = QTextCursor(doc)
+        while True:
+            found = doc.find(keyword, search_cursor, flags)
+            if found.isNull():
+                break
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = found
+            selection.format = highlight_format
+            selections.append(selection)
+            search_cursor = QTextCursor(found)
+            search_cursor.setPosition(found.selectionEnd())
+        self.receive_text.setExtraSelections(selections)
+        self.receive_match_count_label.setText(f"{self._tr('匹配：')}{len(selections)}")
+
+    def find_receive_next(self):
+        self._find_receive_match(backward=False)
+
+    def find_receive_previous(self):
+        self._find_receive_match(backward=True)
+
+    def _find_receive_match(self, backward=False):
+        keyword = self.receive_search_edit.text()
+        if not keyword:
+            return
+        flags = QTextDocument.FindFlags()
+        if backward:
+            flags |= QTextDocument.FindBackward
+        if self.receive_text.find(keyword, flags):
+            return
+        # 到头后循环查找
+        cursor = self.receive_text.textCursor()
+        cursor.movePosition(QTextCursor.End if backward else QTextCursor.Start)
+        self.receive_text.setTextCursor(cursor)
+        self.receive_text.find(keyword, flags)
+
     def flush_buffer(self):
         """刷新接收缓冲区，将数据一次性显示"""
         if len(self.receive_buffer) > 0:
@@ -1897,7 +2123,8 @@ class UartAssistantWindow(QMainWindow):
             # 每刷新一次缓冲区计为接收到一条数据
             self.receive_packet_count += 1
             self.current_line_has_timestamp = False  # 强制在新行显示
-            self.display_receive_data(data_to_display, 'RX')
+            self.display_receive_data(
+                data_to_display, 'RX', frame_time_ms=self._buffer_first_byte_ms or None)
             # 清空缓冲区
             self.receive_buffer.clear()
         # 重置首字节时间戳，让下一帧重新计时
@@ -1986,12 +2213,15 @@ class UartAssistantWindow(QMainWindow):
         
         try:
             # 处理非预期的参数类型（如布尔值）
+            from_input = data is None or not isinstance(data, bytes)
             if data is not None and not isinstance(data, bytes):
                 data = None
-            
+            input_text = self.send_text.toPlainText() if from_input else None
+            input_is_hex = self.send_hex_radio.isChecked() if from_input else False
+
             if data is None:
-                input_text = self.send_text.toPlainText()
-                
+                input_text = input_text or ""
+
                 if self.send_hex_radio.isChecked():
                     try:
                         data = bytes.fromhex(input_text.replace(' ', ''))
@@ -2033,6 +2263,9 @@ class UartAssistantWindow(QMainWindow):
                     if not _skip:
                         self.update_send_stats()
                 QTimer.singleShot(0, _post_send_ui)
+                if from_input and input_text:
+                    self.add_to_history(is_hex=input_is_hex, input_text=input_text)
+                    self.send_history_index = None
                 return True
             else:
                 return False
@@ -2392,10 +2625,15 @@ class UartAssistantWindow(QMainWindow):
                 'use_custom_interval': interval_check.isChecked(),
                 'custom_interval_ms': int(interval_spin.value()),
             }
+            # 原地更新同一 dict（不替换对象）：批量发送运行中编辑时，调度器持有的指令 id 锚点保持有效，
+            # 配合 resync_batch_timer() 让新间隔/内容立即生效。
+            command.update(updated_command)
             if frame_state.get('frame_units'):
-                updated_command['frame_units'] = frame_state['frame_units']
-                updated_command['frame_format'] = frame_state['frame_format']
-            self.batch_commands[selected_row] = updated_command
+                command['frame_units'] = frame_state['frame_units']
+                command['frame_format'] = frame_state['frame_format']
+            else:
+                command.pop('frame_units', None)
+                command.pop('frame_format', None)
             self.save_batch_commands()
             self.refresh_commands_table()
             dialog.accept()
@@ -2865,6 +3103,7 @@ class UartAssistantWindow(QMainWindow):
                 interval_label.setStyleSheet("color: #888;")
                 cell_layout.addWidget(interval_label)
             cell_layout.addStretch()
+            cell.setAttribute(Qt.WA_StyledBackground, True)
             self.commands_table.setCellWidget(i, 1, cell)
 
             # 指令名称
@@ -2878,12 +3117,103 @@ class UartAssistantWindow(QMainWindow):
             # 格式
             format_item = QTableWidgetItem(cmd.get('format', '文本'))
             self.commands_table.setItem(i, 4, format_item)
-    
+
+            # 本轮逐条发送结果（成功/失败/无效）
+            result_item = QTableWidgetItem("")
+            self.commands_table.setItem(i, 5, result_item)
+
+        # 删除指令后清理残留结果，避免 id 复用导致串状态
+        valid_ids = {id(c) for c in self.batch_commands}
+        self._batch_results = {
+            cmd_id: value for cmd_id, value in self._batch_results.items()
+            if cmd_id in valid_ids
+        }
+        for row in range(self.commands_table.rowCount()):
+            self._apply_batch_row_visual(row)
+
+        # 若正在批量发送，指令集合/内容变化后立即按最新状态重新挂起调度
+        self.resync_batch_timer()
+
+    def _batch_row_for_id(self, cmd_id):
+        """按对象 id 查找表格行，避免内容相同的字典误判。"""
+        for row, cmd in enumerate(self.batch_commands):
+            if id(cmd) == cmd_id:
+                return row
+        return -1
+
+    def _apply_batch_row_visual(self, row):
+        """刷新一行的当前执行高亮和结果颜色。"""
+        if not (0 <= row < len(self.batch_commands)):
+            return
+        cmd = self.batch_commands[row]
+        current = id(cmd) == self._batch_current_cmd_id
+        background = QColor("#E3F2FD") if current else None
+
+        for col in range(6):
+            item = self.commands_table.item(row, col)
+            if item is not None:
+                item.setBackground(QBrush(background) if background is not None else QBrush())
+
+        action_widget = self.commands_table.cellWidget(row, 0)
+        if isinstance(action_widget, QPushButton):
+            bg_css = "background-color: #E3F2FD;" if current else ""
+            action_widget.setStyleSheet(f"QPushButton {{ padding: 1px 2px; {bg_css} }}")
+        select_widget = self.commands_table.cellWidget(row, 1)
+        if select_widget is not None:
+            select_widget.setStyleSheet("background-color: #E3F2FD;" if current else "")
+
+        result_item = self.commands_table.item(row, 5)
+        if result_item is None:
+            return
+        state, tooltip = self._batch_results.get(id(cmd), ("", ""))
+        result_text = {
+            'sending': self._tr("发送中"),
+            'success': self._tr("成功"),
+            'failed': self._tr("失败"),
+            'invalid': self._tr("无效"),
+        }.get(state, "")
+        result_item.setText(result_text)
+        result_item.setToolTip(tooltip or "")
+        color = {
+            'sending': "#1565C0",
+            'success': "#2E7D32",
+            'failed': "#C62828",
+            'invalid': "#C62828",
+        }.get(state)
+        result_item.setForeground(QBrush(QColor(color)) if color else QBrush())
+
+    def _set_batch_current_cmd(self, cmd):
+        old_id = self._batch_current_cmd_id
+        new_id = id(cmd) if cmd is not None else None
+        self._batch_current_cmd_id = new_id
+        for cmd_id in {old_id, new_id}:
+            if cmd_id is not None:
+                row = self._batch_row_for_id(cmd_id)
+                if row >= 0:
+                    self._apply_batch_row_visual(row)
+
+    def _set_batch_result(self, cmd, state, tooltip=""):
+        self._batch_results[id(cmd)] = (state, tooltip)
+        row = self._batch_row_for_id(id(cmd))
+        if row >= 0:
+            self._apply_batch_row_visual(row)
+
+    def _reset_batch_feedback(self):
+        self._batch_results.clear()
+        self._batch_current_cmd_id = None
+        self._batch_next_cmd_id = None
+        self._batch_next_due_ms = None
+        if hasattr(self, 'commands_table'):
+            for row in range(self.commands_table.rowCount()):
+                self._apply_batch_row_visual(row)
+
     def update_command_enabled(self, index, state):
         """更新指令的选中状态"""
         if 0 <= index < len(self.batch_commands):
             self.batch_commands[index]['enabled'] = state == Qt.Checked
             self.save_batch_commands()
+            # 勾选变化立即生效：动态读取启用列表并重新挂起
+            self.resync_batch_timer()
     
     def edit_batch_command_idx(self, index):
         """通过索引编辑指令"""
@@ -2979,8 +3309,12 @@ class UartAssistantWindow(QMainWindow):
         print("[DEBUG] 清除接收区")
         self.receive_text.clear()
         self.receive_display_size = 0
-        if hasattr(self, 'receive_line_count'):
-            self.receive_line_count = 0
+        self.receive_line_count = 0
+        self.receive_display_lines.clear()
+        self._last_rx_frame_ms = None
+        self.receive_text.setExtraSelections([])
+        if hasattr(self, 'receive_match_count_label'):
+            self.receive_match_count_label.setText("")
         # 同时清零收发字节统计和收发条数统计
         self.receive_count = 0
         self.receive_packet_count = 0
@@ -3053,59 +3387,94 @@ class UartAssistantWindow(QMainWindow):
                 and hasattr(self, 'commands_table'):
             self.refresh_commands_table()
     
-    def _get_next_batch_interval(self):
-        """根据"全部固定间隔"开关及下一条指令的自定义 interval，计算下一条指令发送前的等待时间(ms)。
-        - 勾选"全部固定间隔"：始终返回全局间隔
-        - 未勾选：若下一条指令 use_custom_interval=True 返回它的 custom_interval_ms；否则 0（立即发下一条）
+    def _enabled_batch_commands(self):
+        """实时返回当前已勾选启用的指令列表（不做快照，保证改参数立即生效）。"""
+        return [c for c in self.batch_commands if c.get('enabled', True)]
+
+    def _interval_after_command(self, cmd):
+        """发送完某条指令后应等待的时间(ms)：发完"本条"→按"本条自己"的间隔等待→再发下一条。
+        - 勾选"全部固定间隔"：用全局间隔
+        - 未勾选：该条开启自定义间隔则用其 custom_interval_ms；否则 0（立即发下一条）
         """
         if getattr(self, 'batch_fixed_interval_check', None) is not None and self.batch_fixed_interval_check.isChecked():
             return max(0, int(self.batch_interval_spin.value()))
-        # 未勾选：读取下一条指令的自定义间隔
-        try:
-            next_cmd = self.selected_commands[self.current_command_index]
-        except (IndexError, AttributeError):
-            return 0
-        if next_cmd.get('use_custom_interval', False):
-            return max(0, int(next_cmd.get('custom_interval_ms', 0) or 0))
+        if cmd is not None and cmd.get('use_custom_interval', False):
+            return max(0, int(cmd.get('custom_interval_ms', 0) or 0))
         return 0
-    
+
+    def _arm_batch_timer(self, interval_ms, next_cmd):
+        """按 interval_ms 挂起可取消的调度定时器，并记录下一条待发指令。"""
+        interval_ms = max(0, int(interval_ms))
+        self._pending_cmd_id = id(next_cmd) if next_cmd is not None else None
+        self._batch_next_cmd_id = self._pending_cmd_id
+        self._batch_next_due_ms = int(time.monotonic() * 1000) + interval_ms
+        self.batch_timer.start(interval_ms)
+        if interval_ms > 0:
+            self.batch_countdown_timer.start()
+        else:
+            self.batch_countdown_timer.stop()
+        self._update_batch_progress_label()
+
+    def _update_batch_progress_label(self):
+        """更新轮次进度，并在下一条等待期间显示实时倒计时。"""
+        if not hasattr(self, 'batch_progress_label'):
+            return
+        if self.batch_infinite_check.isChecked():
+            total = "∞"
+        else:
+            total = str(self.batch_total)
+        text = f"{self._tr('进度：')}{self.batch_count}/{total}"
+        tooltip = ""
+        if self.batch_sending and self._batch_next_due_ms is not None:
+            remaining = max(0, self._batch_next_due_ms - int(time.monotonic() * 1000))
+            if remaining <= 0:
+                countdown = self._tr("立即")
+            elif remaining >= 1000:
+                countdown = f"{remaining / 1000:.1f}s"
+            else:
+                countdown = f"{remaining:.0f}ms"
+            text += f" | {self._tr('下一条：')}{countdown}"
+            next_cmd = next(
+                (c for c in self.batch_commands if id(c) == self._batch_next_cmd_id), None)
+            if next_cmd is not None:
+                name = next_cmd.get('name') or next_cmd.get('content', '')
+                tooltip = f"{self._tr('下一条：')}{name}"
+        self.batch_progress_label.setText(text)
+        self.batch_progress_label.setToolTip(tooltip)
+
+    def _update_batch_countdown(self):
+        if not self.batch_sending or self._batch_next_due_ms is None:
+            self.batch_countdown_timer.stop()
+            return
+        self._update_batch_progress_label()
+
     def start_batch_send(self):
         print("[DEBUG] 开始批量发送")
         if not self.is_open:
             print("[DEBUG] 串口未打开")
             QMessageBox.warning(self, self._tr("警告"), self._tr("串口未打开"))
             return
-        
-        # 过滤出选中的指令
-        self.selected_commands = [cmd for cmd in self.batch_commands if cmd.get('enabled', True)]
-        if not self.selected_commands:
+
+        enabled = self._enabled_batch_commands()
+        if not enabled:
             QMessageBox.warning(self, self._tr("警告"), self._tr("请至少选择一条指令"))
             return
-        
+
         self.batch_sending = True
         self.batch_count = 0
         self.batch_total = self.batch_count_spin.value() if not self.batch_infinite_check.isChecked() else 0
-        self.current_command_index = 0
+        self._last_sent_cmd_id = None
+        self._pending_cmd_id = None
+        self._reset_batch_feedback()
         self.batch_start_btn.setEnabled(False)
         self.batch_stop_btn.setEnabled(True)
-        
-        # 立即发送第一条（不需要等待）；后续按"发完后等间隔时间再发下一条"语义调度
-        QTimer.singleShot(0, self._batch_send_next)
-    
-    def _batch_send_next(self):
-        """发送下一条选中指令；发完后按下一条指令(或全局)的间隔调度下一次执行。"""
-        if not self.batch_sending:
-            return
-        if not self.selected_commands:
-            self.stop_batch_send()
-            return
-        
-        # 取出当前指令
-        cmd = self.selected_commands[self.current_command_index]
-        content = cmd.get('content', '')
-        format_type = cmd.get('format', '文本')
-        
-        # 优先按帧规则构造（支持递增值等），否则回退到 content 字段
+        self._update_batch_progress_label()
+
+        # 立即发送第一条（不需要等待）
+        self._arm_batch_timer(0, enabled[0])
+
+    def _build_command_bytes(self, cmd):
+        """把一条批量指令构造成待发送字节（优先帧规则，否则回退 content）。"""
         data = None
         frame_units = cmd.get('frame_units')
         if frame_units:
@@ -3116,7 +3485,8 @@ class UartAssistantWindow(QMainWindow):
                 print(f"[ERROR] 帧规则构造失败: {e}，回退到 content 字段")
                 data = None
         if data is None:
-            if format_type == 'HEX':
+            content = cmd.get('content', '')
+            if cmd.get('format', '文本') == 'HEX':
                 try:
                     data = bytes.fromhex(content.replace(' ', ''))
                 except Exception as e:
@@ -3129,45 +3499,111 @@ class UartAssistantWindow(QMainWindow):
                 processed_content = processed_content.replace('\\t', '\t')
                 processed_content = processed_content.replace('\\\\', '\\')
                 data = processed_content.encode('utf-8')
-        
-        if data and len(data) > 0:
-            self.send_data(data)
-        
-        # 更新索引
-        self.current_command_index += 1
-        if self.current_command_index >= len(self.selected_commands):
-            # 完成一轮
+        return data
+
+    def _next_enabled_after(self, sent_cmd, enabled):
+        """按当前实时列表，求发送完 sent_cmd 之后的下一条启用指令；找不到则取列表首条（新一轮）。
+        sent_cmd 为 None（首轮/定位失败）时返回首条。"""
+        if not enabled:
+            return None
+        if sent_cmd is not None:
+            idx = next(
+                (i for i, c in enumerate(self.batch_commands) if c is sent_cmd), -1)
+            for i in range(idx + 1, len(self.batch_commands)):
+                c = self.batch_commands[i]
+                if c.get('enabled', True) and c in enabled:
+                    return c
+        return enabled[0]
+
+    def _batch_send_next(self):
+        """定时器到点：发送 pending 指令；发完按"本条"间隔重新挂起，等待发下一条。"""
+        if not self.batch_sending:
+            return
+        if not self.is_open:
+            self.stop_batch_send()
+            return
+        enabled = self._enabled_batch_commands()
+        if not enabled:
+            self.stop_batch_send()
+            return
+
+        # 定位本次要发的指令：优先用挂起时记录的 _pending_cmd_id（动态匹配最新对象），
+        # 定位不到（被删/被禁用/被替换）则退化为已发指令的下一条。
+        cmd = None
+        if self._pending_cmd_id is not None:
+            for c in enabled:
+                if id(c) == self._pending_cmd_id:
+                    cmd = c
+                    break
+        if cmd is None:
+            sent_cmd = next((c for c in self.batch_commands if id(c) == self._last_sent_cmd_id), None)
+            cmd = self._next_enabled_after(sent_cmd, enabled)
+        self._pending_cmd_id = None
+        self._batch_next_cmd_id = None
+        self._batch_next_due_ms = None
+        self._set_batch_current_cmd(cmd)
+        self._set_batch_result(cmd, 'sending')
+
+        data = self._build_command_bytes(cmd)
+        if not data:
+            # 空指令或 HEX 解析失败：明确标记无效，但不中断后续指令
+            self._set_batch_result(
+                cmd, 'invalid', self._tr("指令为空或 HEX 格式无效"))
+        else:
+            ok = self.send_data(data, show_errors=False)
+            self._set_batch_result(
+                cmd, 'success' if ok else 'failed',
+                "" if ok else self._tr("发送失败："))
+        self._last_sent_cmd_id = id(cmd)
+
+        # 发完当前启用列表的最后一条，即完成一轮
+        if cmd is enabled[-1]:
             self.batch_count += 1
-            self.current_command_index = 0
-            if self.batch_infinite_check.isChecked():
-                self.batch_progress_label.setText(f"{self._tr('进度：')}{self.batch_count}/∞")
-            else:
-                self.batch_progress_label.setText(f"{self._tr('进度：')}{self.batch_count}/{self.batch_total}")
-                if self.batch_count >= self.batch_total:
-                    print("[DEBUG] 批量发送完成")
-                    self.stop_batch_send()
-                    return
-        
-        # 语义：发完当前指令后，等 next_interval 再发下一条
-        next_interval = self._get_next_batch_interval()
-        QTimer.singleShot(next_interval, self._batch_send_next)
-    
+            self._update_batch_progress_label()
+            if not self.batch_infinite_check.isChecked() and self.batch_count >= self.batch_total:
+                print("[DEBUG] 批量发送完成")
+                self.stop_batch_send()
+                return
+
+        # 求下一条启用指令（末条之后回到首条）；发完"本条"，按"本条自己"的间隔等待再发下一条
+        next_cmd = self._next_enabled_after(cmd, enabled)
+        self._arm_batch_timer(self._interval_after_command(cmd), next_cmd)
+
+    def resync_batch_timer(self):
+        """指令参数（间隔/启用/内容/增删/顺序）或全局间隔在运行中发生变化时，立即按最新状态重新挂起。
+        - 若定时器未激活（首条尚未发出的极短窗口）则不干预；
+        - 以刚发完的指令为锚点求下一条，并按锚点指令的最新间隔重新计时，实现"改完立即生效"。"""
+        if not getattr(self, 'batch_sending', False):
+            return
+        enabled = self._enabled_batch_commands()
+        if not enabled:
+            self.stop_batch_send()
+            return
+        sent_cmd = next((c for c in self.batch_commands if id(c) == self._last_sent_cmd_id), None)
+        if sent_cmd is None:
+            # 首条还没发出去：直接挂 0 立即发当前首条
+            self._arm_batch_timer(0, enabled[0])
+            return
+        next_cmd = self._next_enabled_after(sent_cmd, enabled)
+        self._arm_batch_timer(self._interval_after_command(sent_cmd), next_cmd)
+
     # 保留兼容性：老 API 名字仍可被外部调用（如翻译测试、快捷键），但走新路径
     def batch_send_timeout(self):
         self._batch_send_next()
-    
+
     def stop_batch_send(self):
         print("[DEBUG] 停止批量发送")
         self.batch_sending = False
-        # 老实现的 batch_timer 已被移除；这里只是保留字段清理避免残留
-        if getattr(self, 'batch_timer', None):
-            try:
-                self.batch_timer.stop()
-            except Exception:
-                pass
-            self.batch_timer = None
+        self.batch_timer.stop()
+        self.batch_countdown_timer.stop()
+        self._pending_cmd_id = None
+        self._last_sent_cmd_id = None
+        self._batch_next_cmd_id = None
+        self._batch_next_due_ms = None
+        self._set_batch_current_cmd(None)
         self.batch_start_btn.setEnabled(self.batch_enable_check.isChecked())
         self.batch_stop_btn.setEnabled(False)
+        self._update_batch_progress_label()
     
     def on_auto_reply_toggled(self, enabled):
         print(f"[DEBUG] 自动应答状态: {enabled}")
@@ -3995,12 +4431,82 @@ class UartAssistantWindow(QMainWindow):
 
         return bytes(data)
     
-    def add_to_history(self, data):
-        hex_str = ' '.join(f'{b:02X}' for b in data)
-        if hex_str not in self.send_history:
-            self.send_history.append(hex_str)
-            if len(self.send_history) > MAX_HISTORY_COUNT:
-                self.send_history.pop(0)
+    def add_to_history(self, data=None, is_hex=False, input_text=None):
+        """记录单次发送历史。直接传 bytes 时按 HEX 文本保存。"""
+        if input_text is None:
+            if not isinstance(data, (bytes, bytearray)):
+                return
+            input_text = ' '.join(f'{b:02X}' for b in data)
+            is_hex = True
+        entry = {'text': input_text, 'hex': bool(is_hex)}
+        # 相同内容再次发送时移到最新位置，保证 ↑ 首先召回最近一次发送
+        self.send_history = [
+            item for item in self.send_history
+            if not (item.get('text') == entry['text'] and item.get('hex') == entry['hex'])
+        ]
+        self.send_history.append(entry)
+        if len(self.send_history) > MAX_HISTORY_COUNT:
+            self.send_history = self.send_history[-MAX_HISTORY_COUNT:]
+
+    def _on_send_input_changed(self):
+        """用户手动编辑后退出历史浏览状态，下一次 ↑ 重新保存草稿。"""
+        if not self._loading_send_history and self.send_history_index is not None:
+            self.send_history_index = None
+
+    def eventFilter(self, obj, event):
+        """单次发送框：首行按 ↑ 召回历史；浏览历史时按 ↓ 向后恢复。"""
+        if obj is self.send_text and event.type() == QEvent.KeyPress:
+            if event.modifiers() == Qt.NoModifier:
+                key = event.key()
+                cursor = self.send_text.textCursor()
+                if key == Qt.Key_Up and not cursor.hasSelection():
+                    if self.send_history_index is not None or cursor.blockNumber() == 0:
+                        if self._recall_send_history(-1):
+                            return True
+                elif key == Qt.Key_Down and self.send_history_index is not None:
+                    if self._recall_send_history(1):
+                        return True
+        return super().eventFilter(obj, event)
+
+    def _recall_send_history(self, direction):
+        """direction=-1 向更早召回，+1 向更新召回；越过最新一条时恢复输入草稿。"""
+        if not self.send_history:
+            return False
+        if direction < 0:
+            if self.send_history_index is None:
+                self._send_history_draft = (
+                    self.send_text.toPlainText(), self.send_hex_radio.isChecked())
+                self.send_history_index = len(self.send_history) - 1
+            else:
+                self.send_history_index = max(0, self.send_history_index - 1)
+        else:
+            if self.send_history_index is None:
+                return False
+            self.send_history_index += 1
+            if self.send_history_index >= len(self.send_history):
+                self.send_history_index = None
+                text, is_hex = self._send_history_draft
+                self._restore_send_history_text(text, is_hex)
+                return True
+
+        entry = self.send_history[self.send_history_index]
+        self._restore_send_history_text(entry.get('text', ''), entry.get('hex', False))
+        return True
+
+    def _restore_send_history_text(self, text, is_hex):
+        self._loading_send_history = True
+        try:
+            self.send_text.setPlainText(text)
+            if is_hex:
+                self.send_hex_radio.setChecked(True)
+            else:
+                self.send_text_radio.setChecked(True)
+            cursor = self.send_text.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            self.send_text.setTextCursor(cursor)
+        finally:
+            self._loading_send_history = False
+        self.update_send_stats()
     
     def load_config(self):
         print("[DEBUG] 加载配置")
@@ -4100,6 +4606,10 @@ class UartAssistantWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(self.toggle_serial)
         QShortcut(QKeySequence("Ctrl+S"), self).activated.connect(lambda: self.send_data())
         QShortcut(QKeySequence("Ctrl+L"), self).activated.connect(self.clear_receive)
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(
+            lambda: self.toggle_receive_search(True))
+        QShortcut(QKeySequence(Qt.Key_F5), self).activated.connect(self.start_batch_send)
+        QShortcut(QKeySequence(Qt.Key_F6), self).activated.connect(self.stop_batch_send)
         QShortcut(QKeySequence("Ctrl++"), self).activated.connect(lambda: self.zoom_font(1))
         QShortcut(QKeySequence("Ctrl+-"), self).activated.connect(lambda: self.zoom_font(-1))
     
